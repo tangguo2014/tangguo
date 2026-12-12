@@ -50,9 +50,15 @@ import time
 from datetime import datetime, timedelta, timezone
 
 try:
-    import requests
+    # ⚠️ 必须用 curl_cffi：腾讯 EdgeOne 的 WAF 会识别 TLS 指纹，
+    #    Python requests 的 OpenSSL 特征会被判为爬虫，写操作一律 403。
+    #    curl_cffi 模拟 Safari/Chrome 的真实 TLS 握手，能正常通过。
+    from curl_cffi import requests
+    CFFI_IMPERSONATE = os.getenv('YL_IMP', 'chrome131')
 except ImportError:
-    print('请先安装依赖：python -m pip install requests')
+    print('❌ 缺少依赖，请先安装：')
+    print('   pip install curl_cffi')
+    print('   （青龙：依赖管理 → Python3 → 添加 curl_cffi）')
     sys.exit(1)
 
 APPID = 'wx6a227859dbec4a88'
@@ -147,7 +153,7 @@ class Session:
         self.name = name
         self.token = token
         self.tag = '[%s]' % name
-        self.s = requests.Session()
+        self.s = requests.Session(impersonate=CFFI_IMPERSONATE) if hasattr(requests, 'Session') else requests.Session()
         self.s.trust_env = False
         self.log = {
             'sign': '', 'sign_rw': 0.0,
@@ -168,12 +174,21 @@ class Session:
             'User-Agent': UA,
             'Referer': REFERER,
         }
+        # ⚠️ 空 body 必须发 {}，发空字符串会被 EdgeOne 拦成 403
+        payload = json.dumps(body if body is not None else {}, separators=(',', ':'))
+        kw = {'headers': headers, 'timeout': timeout}
+        if method != 'GET':
+            kw['data'] = payload.encode()
+        # ⚠️ impersonate 必须每次请求都传，Session 级不生效
+        try:
+            kw['impersonate'] = CFFI_IMPERSONATE
+        except NameError:
+            pass
         try:
             if method == 'GET':
-                r = self.s.get(url, headers=headers, timeout=timeout)
+                r = self.s.get(url, **kw)
             else:
-                payload = '' if body is None else json.dumps(body, separators=(',', ':'))
-                r = self.s.post(url, headers=headers, data=payload, timeout=timeout)
+                r = self.s.post(url, **kw)
             if r.status_code == 404:
                 return {'Code': '404', 'Msg': '接口不存在'}
             try:
@@ -202,13 +217,10 @@ class Session:
 
     # ---------------- 签到 ----------------
     def do_sign(self):
-        info = self.call(GAME + 'v1/eggGame/getSignInfo')
-        if self.ok(info):
-            days = (info.get('Data') or {}).get('dailyRewardList') or []
-            if days and days[0].get('signedStatus') == 1:
-                self.log['sign'] = '已签'
-                say(self.tag, '📅 今日已签到')
-                return
+        # ⚠️ 不要用 dailyRewardList[0] 或 todaySignStatus 预判！
+        #    - days[0] 是周期第一天，永远 signedStatus=1 → 第2天起全部漏签
+        #    - todaySignStatus 签到后会从 1 变 0，不可靠
+        #    正确做法：直接调 doSign，服务端判重（返回 10401 即已签）
         r = self.call(GAME + 'v1/eggGame/doSign')
         if self.ok(r):
             rw = float((r.get('Data') or {}).get('reward') or 0)
