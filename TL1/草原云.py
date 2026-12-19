@@ -11,6 +11,8 @@
         代理格式通用socks5://1.2.3.4:8080
                   http://user:pwd@1.2.3.4:8080
 
+【定时】cron 0 10 * * *
+      建议每天十点以后，太早了阅读文章刷新不出来
 
 【可选变量】
   OCR_SERVER        滑块 OCR 服务地址（默认 https://ddddocr.xzxxn7.live）
