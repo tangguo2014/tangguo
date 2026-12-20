@@ -4,7 +4,7 @@
  *
  * 【环境变量】
  * 变量名：iqoo_gpt
- * 格式：备注#accessToken
+ * 格式：备注#Authorization（一月失效）
  * 示例：糖果块儿#eyJ0eXAiOiJKV1Qi...
  * 多账号：& 或换行分隔
  *
