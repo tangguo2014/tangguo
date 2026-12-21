@@ -6,16 +6,16 @@
  APP：草原云
 
 【变量】cyy_gpt = 手机号#密码
-              或备注#手机号#密码[#代理] （代理只是多账号备用，可有可无）
+              或备注#手机号#密码[#代理] （不添加代理不影响）
               多账号用 & 或换行分隔
         代理格式通用socks5://1.2.3.4:8080
                   http://user:pwd@1.2.3.4:8080
 
-【定时】cron 0 10 * * *
-      建议每天十点以后，太早了阅读文章刷新不出来
 
 【可选变量】
-  CYY_PROXY_EXTRACT  网络错误拉黑IP需要添加代理 https://service.ipzan.com……
+  CYY_PROXY_EXTRACT  黑了IP需要加代理
+                    可以选择最便宜的品赞三分钟IP模式（本子自动提取IP更换）
+                    例如https://service.ipzan.com……
   OCR_SERVER        滑块 OCR 服务地址（默认 https://ddddocr.xzxxn7.live）
                     滑块直接使用雪乃ocr
                     配了就用 OCR 识别滑块（失败自动回退本地 PIL 识别）
@@ -239,6 +239,14 @@ def code_of(js):
         return -1
 
 
+def is_transient_msg(resp):
+    """服务端偶发「网络连接异常」等临时性失败 → 可以安全重试。"""
+    if not isinstance(resp, dict):
+        return False
+    msg = str(resp.get("msg") or "")
+    return ("网络连接异常" in msg) or ("系统繁忙" in msg) or ("稍后再试" in msg)
+
+
 def ok(js):
     return isinstance(js, dict) and code_of(js) in (0, 200)
 
@@ -320,6 +328,7 @@ class Cyy:
         self.phone = phone
         self.password = password
         self.proxy = proxy if isinstance(proxy, ProxyConfig) else ProxyConfig.direct()
+        self._proxy_static = False
 
         self.member_token = ""      # cyy 原生 token（登录返回）
         self.member_id = 0
@@ -346,22 +355,73 @@ class Cyy:
             self.s.proxies = self.proxy.to_requests()
 
     # ---------- HTTP ----------
-    def http_get(self, url, headers=None, timeout=25):
-        try:
-            r = self.s.get(url, headers=headers or {}, timeout=timeout)
-            return r.text
-        except Exception as e:
-            log(f"GET 失败 {cut(url, 60)} {str(e)[:50]}")
-            return ""
+    def renew_proxy(self):
+        """代理可能已过期（ipzan minute=3）：重新提取一个并换绑到 session。成功返回 True。"""
+        if getattr(self, '_proxy_static', None):
+            return False   # 手动指定固定代理 → 不能换
+        newp = fetch_extract_proxy()
+        if not newp or newp.is_direct():
+            return False
+        self.proxy = newp
+        self.s.proxies = newp.to_requests()
+        log(f"  🔄 代理已重新提取 {newp.label()}")
+        return True
 
-    def http_post(self, url, headers=None, body="", timeout=25):
-        try:
-            r = self.s.post(url, data=body.encode("utf-8") if isinstance(body, str) else body,
-                            headers=headers or {}, timeout=timeout)
-            return r.text
-        except Exception as e:
-            log(f"POST 失败 {cut(url, 60)} {str(e)[:50]}")
-            return ""
+    def _try_get(self, url, headers, timeout):
+        r = self.s.get(url, headers=headers or {}, timeout=timeout)
+        return r.text
+
+    def _try_post(self, url, headers, body, timeout):
+        r = self.s.post(url, data=body.encode("utf-8") if isinstance(body, str) else body,
+                        headers=headers or {}, timeout=timeout)
+        return r.text
+
+    def http_get(self, url, headers=None, timeout=25, retries=3):
+        last = ""
+        renewed = False
+        attempt = 0
+        while attempt < retries or (renewed and attempt < retries + 1):
+            attempt += 1
+            try:
+                text = self._try_get(url, headers, timeout)
+            except Exception as e:
+                last = f"GET 失败 {cut(url, 60)} {str(e)[:50]}"
+                if not renewed and self.renew_proxy():
+                    renewed = True
+                    attempt = 0
+                    continue
+                if attempt < retries:
+                    time.sleep(1.5 * attempt); continue
+                log(last); return ""
+            js = parse_json(text)
+            if is_transient_msg(js) and attempt < retries:
+                time.sleep(1.5 * attempt); continue
+            return text
+        return ""
+
+    def http_post(self, url, headers=None, body="", timeout=25, retries=3):
+        last = ""
+        renewed = False
+        attempt = 0
+        extra = 0
+        while attempt < retries or (extra == 0 and renewed):
+            attempt += 1
+            try:
+                text = self._try_post(url, headers, body, timeout)
+            except Exception as e:
+                last = f"POST 失败 {cut(url, 60)} {str(e)[:50]}"
+                if not renewed and self.renew_proxy():      # 代理过期 → 换新 IP 再试一次（不占 retries 名额）
+                    renewed = True
+                    attempt = 0          # 换 IP 后重置计数，给它一次完整机会
+                    continue
+                if attempt < retries:
+                    time.sleep(1.5 * attempt); continue
+                log(last); return ""
+            js = parse_json(text)
+            if is_transient_msg(js) and attempt < retries:
+                time.sleep(1.5 * attempt); continue
+            return text
+        return ""
 
     def http_bytes(self, url, headers=None, timeout=25):
         try:
@@ -415,9 +475,30 @@ class Cyy:
 
     # ---------- 租户 / 设备令牌 / H5 登录 ----------
     def load_tenant(self):
-        resp = parse_json(self.http_get(TENANT_URL, {"User-Agent": UA}))
-        if not ok(resp):
-            raise RuntimeError(f"租户初始化失败: {resp.get('msg')}")
+        """租户初始化：带重试 + 多入口轮换（ya / static2-ya），避免一两次网络抖动直接失败。"""
+        resp = None
+        last_err = ""
+        hosts = ["https://ya.iyunxh.com", "https://static2-ya.iyunxh.com"]
+        if STATIC and STATIC not in hosts:
+            hosts.insert(0, STATIC.rstrip("/"))
+        for attempt in range(1, 4):
+            for host in hosts:
+                url = host + "/api/aosbase/_auth_h5init/nmgrb.json"
+                try:
+                    r = self.s.get(url, headers={"User-Agent": UA}, timeout=25)
+                    resp = parse_json(r.text)
+                    if ok(resp):
+                        break
+                    last_err = f"{resp.get('code')} {resp.get('msg')} (HTTP {r.status_code})"
+                except Exception as e:
+                    last_err = f"{type(e).__name__}: {str(e)[:60]}"
+                    resp = None
+            if ok(resp):
+                break
+            log(f"  ⚠️ 租户初始化第{attempt}次失败: {last_err}，重试...")
+            time.sleep(2 * attempt)
+        if not ok(resp or {}):
+            raise RuntimeError(f"租户初始化失败: {last_err or (resp or {}).get('msg')}")
         data = resp.get("data")
         if isinstance(data, str):
             data = json.loads(base64.b64decode(data).decode("utf-8"))
@@ -468,13 +549,28 @@ class Cyy:
             "wx_openid": "",
             "wx_unionid": "",
         }
-        qs = "&".join(f"{k}={quote(str(items[k]), safe='')}" for k in sorted(items.keys()))
-        body = dict(items)
-        body["signature"] = md5(qs + "&appkey=" + APPKEY)
-        resp = parse_json(self.http_post(APPUSER_URL, self.h5_headers(False),
-                                         json.dumps(body, ensure_ascii=False)))
+        resp = {}
+        last_err = ""
+        # 多入口轮换：ya.iyunxh.com ↔ static2-ya.iyunxh.com（青龙上出现过单入口被拒 110110）
+        hosts = [API.rstrip("/")]
+        for h in ("https://ya.iyunxh.com", "https://static2-ya.iyunxh.com"):
+            if h not in hosts: hosts.append(h)
+        for attempt in range(1, 4):
+            items["noncestr"] = guid32()
+            items["timestamp"] = str(int(time.time()))
+            qs = "&".join(f"{k}={quote(str(items[k]), safe='')}" for k in sorted(items.keys()))
+            body = dict(items)
+            body["signature"] = md5(qs + "&appkey=" + APPKEY)
+            url = hosts[(attempt - 1) % len(hosts)] + "/api/aosbase/_auth_appuserinit"
+            resp = parse_json(self.http_post(url, self.h5_headers(False),
+                                             json.dumps(body, ensure_ascii=False)))
+            if ok(resp):
+                break
+            last_err = f"{resp.get('code')} {resp.get('msg')}"
+            log(f"  ⚠️ appuserinit 第{attempt}次失败: {last_err}（{url.split('//')[1].split('/')[0]}），重试...")
+            time.sleep(2 * attempt)
         if not ok(resp):
-            raise RuntimeError(f"appuserinit 失败: {resp.get('msg')}")
+            raise RuntimeError(f"appuserinit 失败: {last_err}")
         d = data_of(resp)
         self.access_token = d.get("access_token", "") or ""
         inner = d.get("data") or {}
@@ -487,14 +583,39 @@ class Cyy:
         self.login()
         self.load_tenant()
         self.load_device_token()
-        self.app_user_init()
+        try:
+            self.app_user_init()
+        except RuntimeError as e:
+            # appuserinit 在青龙上偶发 110110 网络连接异常：重新登录拿新 member_token 再试一次
+            log(f"  ⚠️ appuserinit 重试仍失败（{e}），重新登录后再试...")
+            time.sleep(3)
+            self.login()
+            self.load_device_token()
+            self.app_user_init()
 
-    def h5_get(self, url, params=None):
-        r = self.s.get(url, params=params, headers=self.h5_headers(), timeout=20)
-        return parse_json(r.text)
+    def h5_get(self, url, params=None, retries=3):
+        for attempt in range(1, retries + 1):
+            try:
+                r = self.s.get(url, params=params, headers=self.h5_headers(), timeout=20)
+                js = parse_json(r.text)
+            except Exception as e:
+                log(f"h5_get 失败 {cut(url, 50)} {str(e)[:40]}")
+                js = {}
+                if attempt == 1 and self.renew_proxy():
+                    continue
+            if is_transient_msg(js) and attempt < retries:
+                time.sleep(1.5 * attempt); continue
+            return js
+        return js
 
-    def h5_post(self, url, obj):
-        return parse_json(self.http_post(url, self.h5_headers(), json.dumps(obj, ensure_ascii=False)))
+    def h5_post(self, url, obj, retries=3):
+        payload = json.dumps(obj, ensure_ascii=False)
+        for attempt in range(1, retries + 1):
+            js = parse_json(self.http_post(url, self.h5_headers(), payload, retries=1))
+            if is_transient_msg(js) and attempt < retries:
+                time.sleep(1.5 * attempt); continue
+            return js
+        return js
 
     # ---------- 金币 ----------
     def get_gold(self):
@@ -1167,14 +1288,72 @@ def notify(title, content):
             pass
 
 
+def fetch_extract_proxy():
+    """从 CYY_PROXY_EXTRACT（ipzan 等提取链接）现场提取 1 个 IP，返回 ProxyConfig。
+    支持返回：txt（ip:port / ip:port:user:pass / user:pass@ip:port）、json。失败返回 None。"""
+    url = os.getenv("CYY_PROXY_EXTRACT", "").strip()
+    if not url:
+        return None
+    try:
+        r = requests.get(url, timeout=30)
+        text = (r.text or "").strip()
+    except Exception as e:
+        log(f"  ⚠️ 代理提取请求失败: {str(e)[:60]}")
+        return None
+    if not text:
+        return None
+    raw = ""
+    try:
+        j = json.loads(text)
+        if isinstance(j, dict):
+            data = j.get("data")
+            if isinstance(data, list) and data:
+                it = data[0]
+                if isinstance(it, dict):
+                    ip = it.get("ip") or it.get("host") or ""
+                    port = it.get("port") or ""
+                    raw = f"{ip}:{port}"
+                else:
+                    raw = str(it)
+            elif isinstance(data, dict):
+                raw = f"{data.get('ip','')}:{data.get('port','')}"
+            if not raw and j.get("code") not in (0, 200, "0", "200"):
+                log(f"  ⚠️ 代理提取返回: {str(j.get('message') or j.get('msg') or j)[:80]}")
+                return None
+    except Exception:
+        # txt 格式
+        first = text.split()[0].strip()
+        raw = first
+    if not raw:
+        return None
+    if not re.match(r"^[a-z0-9]+://", raw, re.I):
+        raw = "http://" + raw
+    pc = ProxyConfig.parse(raw)
+    if pc.error:
+        log(f"  ⚠️ 代理解析失败: {pc.error}")
+        return None
+    return pc
+
+
 def run_account(idx, total, note, phone, pwd, own_proxy):
     _TLS.tag = f" [{mask_phone(phone)}]"
     log(f"▶ 账号 {idx}/{total} 开始")
     try:
-        proxy = ProxyConfig.parse(own_proxy) if own_proxy else ProxyConfig.direct()
+        if own_proxy:
+            if own_proxy.startswith("http") and ("extract" in own_proxy.lower()) and ("?" in own_proxy):
+                # 第4段直接写提取链接也可以：现场提取 1 个 IP
+                os.environ["CYY_PROXY_EXTRACT"] = own_proxy
+                proxy = fetch_extract_proxy() or ProxyConfig.direct()
+            else:
+                proxy = ProxyConfig.parse(own_proxy)
+        else:
+            proxy = fetch_extract_proxy() or ProxyConfig.direct()
         if proxy.error:
             raise RuntimeError(proxy.error)
+        if not proxy.is_direct():
+            log(f"  🌐 使用代理 {proxy.label()}")
         c = Cyy(phone, pwd, proxy)
+        c._proxy_static = bool(own_proxy) and not (own_proxy.startswith("http") and "extract" in own_proxy.lower() and "?" in own_proxy)
         c.web_ua = random_web_ua()
         summary = c.run()
         log("✅ 账号完成")
