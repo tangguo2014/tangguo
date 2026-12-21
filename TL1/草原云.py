@@ -15,6 +15,7 @@
       建议每天十点以后，太早了阅读文章刷新不出来
 
 【可选变量】
+  CYY_PROXY_EXTRACT  网络错误拉黑IP需要添加代理 https://service.ipzan.com……
   OCR_SERVER        滑块 OCR 服务地址（默认 https://ddddocr.xzxxn7.live）
                     滑块直接使用雪乃ocr
                     配了就用 OCR 识别滑块（失败自动回退本地 PIL 识别）
