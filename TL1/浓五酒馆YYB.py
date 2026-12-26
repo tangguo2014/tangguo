@@ -1,27 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-浓五酒馆 · 签到领积分 + 浓友购抽奖 ＋ 每日登录抽奖（YYB 取码版）
+浓五酒馆 · 签到领积分 + 浓友购抽奖（YYB 取码版）
 
-两套系统、两个 appid、各取一次 code
-
+两套系统、两个 appid、各取一次 code：
   ① 浓五酒馆   wxed3cf95a14b58a26   https://stdcrm.dtmiller.com
      签到 → +5 积分，累计/连续天数
-     
   ② 浓友购     wx99fa98e883130aa3   https://www.wlnxjc.com:8088
-     积分 ≥84 才抽奖，最多 3 次，抽完自动领奖
-     
-  ③ 新增转盘抽奖（每天登录赠送一次机会）
+     浓友购积分 ≥50 才抽奖（积分以浓友购为准），按 积分//50 决定次数（上限3）
 
+变量：
   yyb_gpt = YYB地址#ref，多账号用 & 或换行
             http://12.17.0.25:8000#1
   YYB_PROTOCOL_TOKEN   YYB 开了协议鉴权时填（可选）
 
-变量：
-   cron 6 8 * * * 每天一次自行修改
-
-推送：
-   notify.py（青龙系统配置的企业微信机器人）
-   
+推送：走 notify.py（青龙系统配置的企业微信机器人）
 """
 
 import json
@@ -57,8 +49,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               'UnifiedPCWindowsWechat(0xf254191e) XWEB/19769')
 
 CACHE_DIR = '/ql/data/cache'
-MIN_POINTS_FOR_LOTTERY = 84
-MAX_DRAW = 3
+MIN_POINTS_FOR_LOTTERY = 50   # 浓友购积分：抽一次 50 分（2026-12-25 用户确认）
+MAX_DRAW = 3                 # 每天最多抽 3 次
+LOTTERY_COST_PER_DRAW = 50
 
 _resolved_promotion_id = ''
 
@@ -572,15 +565,10 @@ def nyg_receive(token, record_id, idx):
 
 
 def do_lottery(entry, points, idx):
-    if points < MIN_POINTS_FOR_LOTTERY:
-        log('账号[%d] 积分[%s]<%d，跳过抽奖任务' % (idx, points, MIN_POINTS_FOR_LOTTERY))
-        return {'success': True, 'results': [],
-                'message': '积分不足(需%d分)，当前%s分' % (MIN_POINTS_FOR_LOTTERY, points)}
-
+    """浓友购积分抽奖：50 积分/次（积分是两套小程序共用的那份，酒馆签到攒的）
+    points 参数保留兼容（酒馆 /user/info 的 points 也可作参考），抽奖那一下用浓友购 integral 查的为准"""
     if is_today_lottery_done(entry['ref']):
         return {'success': True, 'results': [], 'message': '今日已完成抽奖'}
-
-    log('账号[%d] 积分[%s]>=%d，开始浓友购抽奖' % (idx, points, MIN_POINTS_FOR_LOTTERY))
 
     code = yyb_get_code(entry, APP_ID_NYG)
     log('账号[%d] 取码成功: %s...' % (idx, code[:12]))
@@ -588,13 +576,20 @@ def do_lottery(entry, points, idx):
     if not nyg_token:
         return {'success': False, 'results': [], 'message': '浓友购登录失败'}
 
-    nyg_integral(nyg_token, idx)
+    nyg_pts = nyg_integral(nyg_token, idx) or 0
+    log('账号[%d] 浓友购积分: %s' % (idx, nyg_pts))
+    can_draw = min(MAX_DRAW, int(nyg_pts) // LOTTERY_COST_PER_DRAW)
+    if can_draw <= 0:
+        log('账号[%d] 浓友购积分[%s]<%d，跳过抽奖' % (idx, nyg_pts, MIN_POINTS_FOR_LOTTERY))
+        return {'success': True, 'results': [],
+                'message': '浓友购积分不足(需%d分)，当前%s分' % (MIN_POINTS_FOR_LOTTERY, nyg_pts)}
+
     activity_id = nyg_active_activity(nyg_token)
     if not activity_id:
         return {'success': True, 'results': [], 'message': '未找到可用活动'}
 
     results = []
-    for i in range(MAX_DRAW):
+    for i in range(can_draw):
         wait(random.uniform(1, 3))
         r = nyg_draw(nyg_token, activity_id, idx)
         if r:
@@ -606,10 +601,10 @@ def do_lottery(entry, points, idx):
     for i, r in enumerate(results):
         log('  第%d次: [%s] - %s' % (i + 1, r.get('awardName'), r.get('prizeName')))
     log('=====================================')
-
-    nyg_integral(nyg_token, idx)
+    nyg_after = nyg_integral(nyg_token, idx)
     return {'success': True, 'results': results,
-            'message': '完成%d/%d次抽奖' % (len(results), MAX_DRAW)}
+            'nygAfter': nyg_after,
+            'message': '完成%d/%d次抽奖' % (len(results), can_draw)}
 
 
 # ==================== 单账号主流程 ====================
@@ -674,6 +669,8 @@ def run_account(entry, idx):
         lot = do_lottery(entry, out['points'], idx)
         out['lotteryResults'] = lot.get('results', [])
         out['lotteryMessage'] = lot.get('message', '')
+        if lot.get('nygAfter') is not None:
+            out['points'] = lot['nygAfter']   # 抽完后的浓友购积分（酒馆那份已扣）
         if not lot.get('success'):
             out['error'] = out['error'] or lot.get('message')
 
@@ -745,7 +742,7 @@ def build_notify(results):
         elif r.get('turntableMessage'):
             lines.append('🎡 转盘抽奖：%s' % r['turntableMessage'])
 
-        lines.append('💰 积分 %s' % r['points'])
+        lines.append('💰 积分 %s' % r['points'])  # 抽奖后余额（浓友购）
         if r['error']:
             lines.append('⚠️ %s' % r['error'])
         lines.append('')
